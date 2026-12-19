@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.example
+.env_examples
+models/
+recordings/
+*.wav
+*.ogg
+*.onnx
+*.onnx.json
