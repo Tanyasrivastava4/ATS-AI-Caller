@@ -21,7 +21,12 @@ from app.voice_bot.dynamic_qa import (
     DynamicQAOrchestrator,
     load_screening_template,
 )
-from app.voice_bot.voice_pipeline import GroqWhisperSTT, PiperTTS
+from app.voice_bot.voice_pipeline import (
+    DEVANAGARI_RE,
+    GroqWhisperSTT,
+    PiperTTS,
+    build_dynamic_stt_prompt,
+)
 
 
 def verify_db_row(call_id: str) -> dict:
@@ -102,6 +107,7 @@ def main() -> None:
             ),
             questions=custom_qs,
             template_id="tpl_mode1_custom_test",
+            ask_language_preference=False,
         )
         cid2 = f"m1_full_{uuid.uuid4().hex[:6]}"
         orch2 = DynamicQAOrchestrator(cid2, cfg_full, brain, tts, runs_dir / cid2)
@@ -163,6 +169,7 @@ def main() -> None:
                 )
             ],
             template_id="tpl_mode1_audio_test",
+            ask_language_preference=False,
         )
         cid3 = f"m1_audio_{uuid.uuid4().hex[:6]}"
         orch3 = DynamicQAOrchestrator(cid3, cfg_audio, brain, tts, runs_dir / cid3, stt=stt)
@@ -175,6 +182,157 @@ def main() -> None:
         assert r_ans.decision == "COMPLETE" and orch3.done, (r_ans, orch3.done)
         db3 = verify_db_row(cid3)
         print(f"[PASS Case 3 - Real Audio .wav Turns] faq_stt={r_faq.transcript!r} | ans_extracted={db3['extracted_data_json']['qa_results'][0]['answer']!r}")
+
+        # ------------------------------------------------------------------
+        # CASE 4: Solution 3 (Turn-1 Language Choice: English Lock & Both/Hinglish)
+        # ------------------------------------------------------------------
+        cfg_lang = DynamicCallConfig(
+            candidate_name="Rahul Verma",
+            role="Python Developer",
+            company="Intileo Technologies",
+            questions=[CustomQuestion(id="q1_exp", question="How many years of Python experience do you have?")],
+            template_id="tpl_mode1_lang_test",
+            ask_language_preference=True,
+        )
+        cid4a = f"m1_lang_en_{uuid.uuid4().hex[:6]}"
+        orch4a = DynamicQAOrchestrator(cid4a, cfg_lang, brain, tts, runs_dir / cid4a, stt=stt, stt_language=None)
+        orch4a.start()
+        t_name = orch4a.step_text("Yes, Rahul speaking.", "en")
+        assert orch4a.stage == "confirm_language", (orch4a.stage, t_name)
+        t_choice_en = orch4a.step_text("English please.", "en")
+        assert t_choice_en.decision == "ENGLISH" and orch4a.stt_language == "en", (t_choice_en, orch4a.stt_language)
+        assert orch4a.stage == "ask_questions", orch4a.stage
+        t_q1 = orch4a.step_text("I have 4 years of Python experience.", "en")
+        assert t_q1.decision == "COMPLETE" and orch4a.done, (t_q1, orch4a.done)
+        db4a = verify_db_row(cid4a)
+        assert db4a["extracted_data_json"]["language_preference"] == "en", db4a["extracted_data_json"]
+        print(f"[PASS Case 4a - Solution 3 English Lock] lang_q={t_name.reply_text!r} | locked={orch4a.stt_language}")
+
+        cid4b = f"m1_lang_both_{uuid.uuid4().hex[:6]}"
+        orch4b = DynamicQAOrchestrator(cid4b, cfg_lang, brain, tts, runs_dir / cid4b, stt=stt, stt_language=None)
+        orch4b.start()
+        t_name_b = orch4b.step_text("Yes, I am Rahul.", "en")
+        assert orch4b.stage == "confirm_language", (orch4b.stage, t_name_b)
+        t_choice_both = orch4b.step_text("Both are fine, we can speak in Hinglish.", "en")
+        assert t_choice_both.decision == "BOTH" and orch4b.stt_language is None and orch4b.language_preference == "both", (t_choice_both, orch4b.stt_language, orch4b.language_preference)
+        assert orch4b.stage == "ask_questions", orch4b.stage
+        print(f"[PASS Case 4b - Solution 3 Both/Hinglish Mode] stt_language={orch4b.stt_language} | pref={orch4b.language_preference}")
+
+        # ------------------------------------------------------------------
+        # CASE 5: Solutions 1+2 (Dynamic STT Context + Sticky Language Guard on Real WAVs)
+        # ------------------------------------------------------------------
+        mic_dir = base_dir / "samples" / "call_runs" / "mic_e612a450"
+        real_dir = base_dir / "samples" / "real"
+        stt_checks = [
+            (
+                "turn_04 (Gurugram)",
+                mic_dir / "turn_04_cand_mic.wav",
+                build_dynamic_stt_prompt("Python Developer", "Intileo Technologies", "What is your current location?"),
+                "en",
+            ),
+            (
+                "turn_05 (Yes)",
+                mic_dir / "turn_05_cand_mic.wav",
+                build_dynamic_stt_prompt("Python Developer", "Intileo Technologies", "Are you willing to relocate to Noida?"),
+                "en",
+            ),
+            (
+                "turn_14 (Career growth)",
+                mic_dir / "turn_14_cand_mic.wav",
+                build_dynamic_stt_prompt("Python Developer", "Intileo Technologies", "Why are you looking for a change?"),
+                "en",
+            ),
+            (
+                "turn_06 (Genuine Hindi)",
+                mic_dir / "turn_06_cand_mic.wav",
+                build_dynamic_stt_prompt("Python Developer", "Intileo Technologies", "क्या आप री-एलोकेशन के लिए सक्षम हैं?"),
+                "hi",
+            ),
+            (
+                "clip5 (Genuine Hindi)",
+                real_dir / "clip5_151821.wav",
+                build_dynamic_stt_prompt("GenAI Python Developer", "Intileo Technologies", "Are you comfortable working in Hybrid Noida?"),
+                "hi",
+            ),
+        ]
+        print("\n=== CASE 5: Solutions 1+2 Dynamic Context + Sticky Guard on Real WAVs ===")
+        for label, wav_path, dyn_prompt, expected_lang in stt_checks:
+            res = stt.transcribe(wav_path, language=None, prompt=dyn_prompt, sticky_lang="en")
+            print(f"  [{label}] expected={expected_lang} got={res.language} ({res.elapsed_s:.2f}s): {res.text!r}")
+            assert res.language == expected_lang, f"{label}: expected lang={expected_lang}, got {res.language} ({res.text!r})"
+            if expected_lang == "en":
+                assert not DEVANAGARI_RE.search(res.text), f"{label} still has Devanagari: {res.text!r}"
+        print("[PASS Case 5 - Solutions 1+2 Real WAV Sticky Guard]")
+
+        # ------------------------------------------------------------------
+        # CASE 6: Revisiting & Changing Already-Answered Previous Questions
+        # ------------------------------------------------------------------
+        cfg_rev = DynamicCallConfig(
+            candidate_name="Rahul Verma",
+            role="Python Developer",
+            company="Intileo Technologies",
+            questions=[
+                CustomQuestion(id="q1_location", question="What is your current location?"),
+                CustomQuestion(id="q2_ctc", question="What is your current and expected CTC?"),
+                CustomQuestion(id="q3_notice", question="What is your notice period in days?"),
+            ],
+            template_id="tpl_mode1_revision_test",
+            ask_language_preference=False,
+        )
+        cid6 = f"m1_rev_{uuid.uuid4().hex[:6]}"
+        orch6 = DynamicQAOrchestrator(cid6, cfg_rev, brain, tts, runs_dir / cid6)
+        orch6.start()
+        assert orch6.step_text("Yes, Rahul speaking.", "en").decision == "CONFIRMED"
+        assert orch6.step_text("Pune.", "en").decision == "COMPLETE"
+        assert orch6.step_text("My current CTC is 12 LPA and expected is 16 LPA.", "en").decision == "COMPLETE"
+        assert orch6.current_idx == 2
+
+        r_inline_rev = orch6.step_text("Wait, earlier for location I said Pune, please change it to Noida.", "en")
+        assert r_inline_rev.decision == "REVISION", r_inline_rev
+        assert "noida" in (orch6.outcomes["q1_location"].answer or "").lower(), orch6.outcomes["q1_location"]
+        assert orch6.current_idx == 2 and orch6.outcomes["q3_notice"].attempts == 0, (orch6.current_idx, orch6.outcomes["q3_notice"])
+
+        r_goback = orch6.step_text("Also can I go back and change my CTC answer from earlier?", "en")
+        assert r_goback.decision == "REVISION" and orch6.current_idx == 1, (r_goback, orch6.current_idx)
+
+        r_reanswer = orch6.step_text("Current CTC is 12 LPA and expected CTC is 18 LPA.", "en")
+        assert r_reanswer.decision == "COMPLETE" and orch6.current_idx == 2, (r_reanswer, orch6.current_idx)
+        assert "18" in (orch6.outcomes["q2_ctc"].answer or ""), orch6.outcomes["q2_ctc"]
+
+        r_final = orch6.step_text("My notice period is 30 days.", "en")
+        assert r_final.decision == "COMPLETE" and orch6.done, (r_final, orch6.done)
+        db6 = verify_db_row(cid6)
+        qa6 = {item["id"]: item for item in db6["extracted_data_json"]["qa_results"]}
+        assert "noida" in qa6["q1_location"]["answer"].lower(), qa6["q1_location"]
+        assert "18" in qa6["q2_ctc"]["answer"], qa6["q2_ctc"]
+        assert "30" in qa6["q3_notice"]["answer"], qa6["q3_notice"]
+        print(f"[PASS Case 6 - Mid-Call Revision] q1={qa6['q1_location']['answer']!r} | q2={qa6['q2_ctc']['answer']!r} | q3={qa6['q3_notice']['answer']!r}")
+
+        # ------------------------------------------------------------------
+        # CASE 7: Multi-Question Answer (also_answered) Syncs Spoken Next Question
+        # ------------------------------------------------------------------
+        cfg_skip = DynamicCallConfig(
+            candidate_name="Rahul Verma",
+            role="Python Developer",
+            company="Intileo Technologies",
+            questions=[
+                CustomQuestion(id="q1_prod", question="Have you done any production project?"),
+                CustomQuestion(id="q2_deploy", question="Have you deployed any project on a server?"),
+                CustomQuestion(id="q3_aws", question="Do you have hands-on experience in AWS?"),
+            ],
+            template_id="tpl_mode1_skip_sync_test",
+            ask_language_preference=False,
+        )
+        cid7 = f"m1_skip_{uuid.uuid4().hex[:6]}"
+        orch7 = DynamicQAOrchestrator(cid7, cfg_skip, brain, tts, runs_dir / cid7)
+        orch7.start()
+        assert orch7.step_text("Yes, Rahul speaking.", "en").decision == "CONFIRMED"
+        r_both = orch7.step_text("I built a hybrid RAG production project and deployed it on a server.", "en")
+        assert r_both.decision == "COMPLETE", r_both
+        if orch7.outcomes["q2_deploy"].status == "answered":
+            assert orch7.current_idx == 2, f"Expected skip to q3_aws (idx 2), got {orch7.current_idx}"
+            assert "aws" in r_both.reply_text.lower(), f"Spoken reply desynced from q3_aws: {r_both.reply_text!r}"
+        print(f"[PASS Case 7 - also_answered Sync] idx={orch7.current_idx} | reply={r_both.reply_text!r}")
     finally:
         brain.close()
         stt.close()

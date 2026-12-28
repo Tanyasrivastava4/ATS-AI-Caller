@@ -10,12 +10,16 @@ Supports BOTH:
 
 import argparse
 import json
+import re
 import sys
 import uuid
 from pathlib import Path
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from app.config import settings
 from app.db.init_db import get_conn, init_db
 from app.voice_bot.call_orchestrator import GREETING_TEXT_EN, ScreeningCallOrchestrator
 from app.voice_bot.context_loader import DEFAULT_GENAI_JD, QdrantContextLoader
@@ -28,7 +32,82 @@ from app.voice_bot.dynamic_qa import (
 )
 from app.voice_bot.live_mic import StreamingSileroVAD, capture_speech_turn, play_wav
 from app.voice_bot.pre_call_planner import build_pre_call_plan
-from app.voice_bot.voice_pipeline import GroqBrain, PiperTTS, build_stt_engine
+from app.voice_bot.voice_pipeline import (
+    DEVANAGARI_RE,
+    GROQ_CHAT_URL,
+    GroqBrain,
+    PiperTTS,
+    TTSResult,
+    build_stt_engine,
+)
+
+ROMAN_HINGLISH_WORDS = {
+    "haan", "han", "nahi", "nhi", "mera", "meri", "mere", "main", "mein", "hoon", "hu",
+    "hai", "hain", "kya", "batao", "bataiye", "pehle", "kitna", "kitne", "kab", "kahan",
+    "kaha", "kar", "karna", "sakta", "sakti", "chalega", "dono", "abhi", "aap", "ji",
+    "theek", "thik", "baad", "baje", "kaam", "din", "kyunki", "samajh", "baat",
+}
+
+
+def _to_devanagari_hinglish(text: str) -> str:
+    """Transliterate typed Roman Hinglish into Devanagari so Hindi Piper speaks cleanly."""
+    if not settings.groq_api_key:
+        return text
+    payload: dict = {
+        "model": settings.groq_llm_model,
+        "temperature": 0.0,
+        "max_tokens": 120,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Convert the user's Roman Hinglish/Hindi sentence into natural Devanagari Hindi "
+                    "for speech synthesis. Keep digits as numbers (e.g. 30, 12) and spell English "
+                    "tech/HR/city words phonetically in Devanagari (e.g. नोएडा, नोटिस पीरियड, एडब्ल्यूएस). "
+                    "Return ONLY the converted text, nothing else."
+                ),
+            },
+            {"role": "user", "content": text},
+        ],
+    }
+    if "qwen3" in settings.groq_llm_model:
+        payload["reasoning_effort"] = "none"
+    elif "gpt-oss" in settings.groq_llm_model:
+        payload["reasoning_effort"] = "low"
+    try:
+        resp = httpx.post(
+            GROQ_CHAT_URL,
+            headers={"Authorization": f"Bearer {settings.groq_api_key}"},
+            json=payload,
+            timeout=8.0,
+        )
+        resp.raise_for_status()
+        out = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+        out = re.sub(r"<think>.*?</think>", "", out, flags=re.DOTALL).strip()
+        return out or text
+    except Exception:
+        return text
+
+
+def _synthesize_typed_candidate_turn(typed_text: str, tts: PiperTTS, out_wav: Path) -> TTSResult:
+    """Convert typed candidate answer (EN, Hindi, or Roman Hinglish) into a candidate WAV turn."""
+    clean = typed_text.strip()
+    explicit_hi = False
+    if clean.lower().startswith("hi:"):
+        explicit_hi = True
+        clean = clean[3:].strip()
+
+    if DEVANAGARI_RE.search(clean):
+        return tts.synthesize(clean, "hi", out_wav)
+
+    tokens = re.findall(r"[a-z]+", clean.lower())
+    hi_hits = sum(1 for tok in tokens if tok in ROMAN_HINGLISH_WORDS)
+    if explicit_hi or hi_hits >= 2:
+        deva = _to_devanagari_hinglish(clean)
+        use_lang = "hi" if DEVANAGARI_RE.search(deva) else "en"
+        return tts.synthesize(deva, use_lang, out_wav)
+
+    return tts.synthesize(clean, "en", out_wav)
 
 
 def _collect_interactive_questions() -> tuple[str, str, list[CustomQuestion]]:
@@ -57,11 +136,14 @@ def _collect_interactive_questions() -> tuple[str, str, list[CustomQuestion]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live interactive mic call with Priya")
     parser.add_argument("--stt", choices=["local_cpu", "groq"], default=None, help="STT backend override")
+    parser.add_argument("--lang", choices=["auto", "en", "hi"], default="auto", help="Speech recognition language mode (default: auto for EN/HI/Hinglish)")
+    parser.add_argument("--skip-lang-check", action="store_true", help="Skip Turn-1 'English, Hindi, or both?' check in Mode #1")
     parser.add_argument("--resume-id", type=str, default=None, help="Optional Qdrant resume_id for personalized call")
     parser.add_argument("--custom-qa", action="store_true", help="Run Mode #1 Dynamic Custom Questions interactively")
     parser.add_argument("--questions-file", type=str, default=None, help="JSON file of custom questions for Mode #1")
     parser.add_argument("--template-id", type=str, default=None, help="Load saved custom questions template from Postgres (e.g. tpl_dynamic_custom)")
     parser.add_argument("--candidate", type=str, default=None, help="Candidate name for Mode #1 confirmation")
+    parser.add_argument("--text-audio", action="store_true", help="Type candidate replies in terminal and convert to WAV audio -> STT -> Brain (office-silent mode)")
     parser.add_argument("--no-speaker", action="store_true", help="Skip speaker playback (print only)")
     args = parser.parse_args()
 
@@ -108,14 +190,16 @@ def main() -> None:
             candidate_id=candidate_id,
             resume_id=plan.candidate.resume_id if plan else None,
             phones=plan.candidate.phones if plan else ["+919800000001"],
+            ask_language_preference=not args.skip_lang_check,
         )
 
     print("[Init] Loading Silero VAD, STT, Brain, and Piper Voices...", flush=True)
-    vad = StreamingSileroVAD()
+    vad = None if args.text_audio else StreamingSileroVAD()
     stt = build_stt_engine(args.stt)
     tts = PiperTTS()
     brain = DynamicQABrain() if use_dynamic_qa else GroqBrain()
 
+    stt_lang = None if args.lang == "auto" else args.lang
     if use_dynamic_qa and dyn_config is not None:
         orch = DynamicQAOrchestrator(
             call_id=call_id,
@@ -124,6 +208,7 @@ def main() -> None:
             tts=tts,
             audio_out_dir=out_dir,
             stt=stt,
+            stt_language=stt_lang,
         )
     else:
         orch = ScreeningCallOrchestrator(
@@ -134,14 +219,19 @@ def main() -> None:
             tts=tts,
             audio_out_dir=out_dir,
             plan=plan,
+            stt_language=stt_lang,
         )
 
     try:
         greeting_wav = orch.start()
         greeting_text = orch.last_bot_text if use_dynamic_qa else (plan.greeting_en if plan else GREETING_TEXT_EN)
+        input_mode = "Text->WAV->STT" if args.text_audio else "Mic"
         print("\n" + "=" * 80)
-        print(f"LIVE CALL STARTED (call_id={call_id} | mode={'Mode#1 DynamicQA' if use_dynamic_qa else 'R1'} | STT={stt.model_size})")
-        print("Speak after Priya finishes. Pause ~1.1s when done. Press Ctrl+C to end.")
+        print(f"LIVE CALL STARTED (call_id={call_id} | mode={'Mode#1 DynamicQA' if use_dynamic_qa else 'R1'} | STT={stt.model_size} | input={input_mode})")
+        if args.text_audio:
+            print("Type candidate reply after Priya prompts (prefix 'hi:' to force Hindi TTS, or 'exit' to stop).")
+        else:
+            print("Speak after Priya finishes. Pause ~1.1s when done. Press Ctrl+C to end.")
         print("=" * 80)
         print(f"\n[PRIYA]: {greeting_text}")
         if not args.no_speaker:
@@ -149,19 +239,33 @@ def main() -> None:
 
         silence_retries = 0
         while not orch.done:
-            turn_wav = out_dir / f"turn_{orch.turn_num + 1:02d}_cand_mic.wav"
-            print("\n[Mic] Listening... speak now.", flush=True)
-            captured = capture_speech_turn(turn_wav, vad=vad, no_speech_timeout_s=12.0, verbose=True)
-            if captured is None:
-                silence_retries += 1
-                print("[Mic] No speech heard.", flush=True)
-                if silence_retries >= 2:
-                    print("[Call] Ending due to silence.")
+            if args.text_audio:
+                turn_wav = out_dir / f"turn_{orch.turn_num + 1:02d}_cand_tts.wav"
+                try:
+                    typed = input("\n[TYPE CANDIDATE REPLY] > ").strip()
+                except EOFError:
                     break
-                continue
+                if not typed:
+                    continue
+                if typed.lower() in {"exit", "quit", "/quit"}:
+                    break
+                cand_tts = _synthesize_typed_candidate_turn(typed, tts, turn_wav)
+                print(f"[SimAudio] {turn_wav.name} ({cand_tts.voice_name}, {cand_tts.audio_duration_s:.2f}s)")
+                turn = orch.step_audio(cand_tts.wav_path)
+            else:
+                turn_wav = out_dir / f"turn_{orch.turn_num + 1:02d}_cand_mic.wav"
+                print("\n[Mic] Listening... speak now.", flush=True)
+                captured = capture_speech_turn(turn_wav, vad=vad, no_speech_timeout_s=12.0, verbose=True)
+                if captured is None:
+                    silence_retries += 1
+                    print("[Mic] No speech heard.", flush=True)
+                    if silence_retries >= 2:
+                        print("[Call] Ending due to silence.")
+                        break
+                    continue
 
-            silence_retries = 0
-            turn = orch.step_audio(captured.wav_path)
+                silence_retries = 0
+                turn = orch.step_audio(captured.wav_path)
             total_s = round(turn.stt_s + turn.brain_s + turn.tts_s, 2)
             label = getattr(turn, "decision", None) or getattr(turn, "intent", "")
             print(f"[YOU]  : {turn.transcript}")

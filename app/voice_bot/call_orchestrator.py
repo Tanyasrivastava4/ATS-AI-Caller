@@ -6,7 +6,7 @@ from typing import Any
 
 from app.db.init_db import create_call_session, log_turn, save_session_result
 from app.voice_bot.pre_call_planner import PreCallPlan
-from app.voice_bot.voice_pipeline import GroqBrain, PiperTTS
+from app.voice_bot.voice_pipeline import GroqBrain, PiperTTS, build_dynamic_stt_prompt
 
 GREETING_TEXT_EN = (
     "Hi, this is Priya calling from Intileo Technologies regarding the GenAI Python Developer role. "
@@ -85,6 +85,7 @@ class ScreeningCallOrchestrator:
     tts: PiperTTS
     audio_out_dir: Path
     plan: PreCallPlan | None = None
+    stt_language: str | None = None
     active_language: str = "en"
     collected: dict[str, Any] = field(default_factory=dict)
     transcript_lines: list[str] = field(default_factory=list)
@@ -156,7 +157,17 @@ class ScreeningCallOrchestrator:
         self.turn_num += 1
         in_path = Path(wav_path)
 
-        stt_out = self.stt.transcribe(in_path)
+        stt_prompt = build_dynamic_stt_prompt(
+            role=self.plan.job.role if self.plan else "GenAI Python Developer",
+            company=self.plan.job.company if self.plan else "Intileo Technologies",
+            last_bot_text=self.last_bot_text,
+        )
+        stt_out = self.stt.transcribe(
+            in_path,
+            language=self.stt_language,
+            prompt=stt_prompt,
+            sticky_lang=self.active_language,
+        )
         pending_before = self.pending_questions()
         brain_out = self.brain.understand(
             transcript=stt_out.text,

@@ -18,6 +18,28 @@ from app.config import settings
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_STT_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+STRONG_HINDI_WORDS = {
+    "मैं", "मेरा", "मेरी", "मुझे", "हम", "हमारा", "हाँ", "हां", "जी", "नहीं",
+    "बजे", "क्योंकि", "कर", "करते", "सकता", "सकती", "हूँ", "हूं", "है", "हैं",
+    "चाहिए", "बताइए", "कितना", "कहाँ", "कब", "अभी", "थोड़ा", "बात", "कॉल",
+}
+
+
+def build_dynamic_stt_prompt(
+    role: str = "",
+    company: str = "",
+    last_bot_text: str = "",
+    extra_terms: list[str] | None = None,
+) -> str:
+    """Build dynamic STT context from active question & job context (no hardcoded city list)."""
+    parts: list[str] = []
+    if role or company:
+        parts.append(f"HR interview for {role or 'role'} at {company or 'company'}.")
+    if last_bot_text:
+        parts.append(f"Question: {last_bot_text}")
+    if extra_terms:
+        parts.append(f"Context: {', '.join(extra_terms[:10])}")
+    return " ".join(parts).strip()[:240]
 
 DEFAULT_JOB_FACTS = """- Role: GenAI / Python Developer
 - Work Mode: Hybrid in Noida (3 days Work From Office, 2 days Work From Home)
@@ -106,7 +128,13 @@ class LocalWhisperSTT:
             cpu_threads=cpu_threads,
         )
 
-    def transcribe(self, wav_path: str | Path, language: str | None = None) -> TranscriptResult:
+    def transcribe(
+        self,
+        wav_path: str | Path,
+        language: str | None = None,
+        prompt: str | None = None,
+        sticky_lang: str | None = None,
+    ) -> TranscriptResult:
         """Transcribe a 16kHz mono WAV file on CPU."""
         t0 = time.perf_counter()
         segments, info = self.model.transcribe(
@@ -147,12 +175,17 @@ class GroqWhisperSTT:
         """Close underlying HTTP client."""
         self.client.close()
 
-    def transcribe(self, wav_path: str | Path, language: str | None = None) -> TranscriptResult:
-        """Transcribe a 16kHz mono WAV file using Groq Audio API."""
-        in_path = Path(wav_path)
+    def _call_groq_stt(
+        self,
+        in_path: Path,
+        language: str | None,
+        prompt: str | None,
+    ) -> tuple[dict[str, Any], float]:
         data = {"model": self.model_size, "response_format": "verbose_json"}
         if language:
             data["language"] = language
+        if prompt:
+            data["prompt"] = prompt
 
         t0 = time.perf_counter()
         with open(in_path, "rb") as fh:
@@ -172,13 +205,43 @@ class GroqWhisperSTT:
                     files={"file": (in_path.name, fh, "audio/wav")},
                 )
         resp.raise_for_status()
-        elapsed = round(time.perf_counter() - t0, 3)
+        return resp.json(), round(time.perf_counter() - t0, 3)
 
-        body = resp.json()
+    def transcribe(
+        self,
+        wav_path: str | Path,
+        language: str | None = None,
+        prompt: str | None = None,
+        sticky_lang: str | None = None,
+    ) -> TranscriptResult:
+        """
+        Transcribe a 16kHz mono WAV file using Groq Audio API.
+        Includes Sticky Language Short-Clip Guard when auto-detecting from English context.
+        """
+        in_path = Path(wav_path)
+        body, elapsed = self._call_groq_stt(in_path, language=language, prompt=prompt)
+
         raw_lang = str(body.get("language") or "en").strip().lower()
         norm_lang = "hi" if raw_lang.startswith("hi") else ("en" if raw_lang.startswith("en") else raw_lang[:2])
+        text = (body.get("text") or "").strip()
+
+        # Solution 2: Sticky Language Guard (prevents short noisy English clips from accidentally flipping to Hindi)
+        if language is None and sticky_lang == "en" and norm_lang == "hi":
+            with wave.open(str(in_path), "rb") as wf:
+                wav_dur = wf.getnframes() / float(wf.getframerate() or 16000)
+            words = [w.strip(".,?!।") for w in text.split() if w.strip()]
+            has_strong_hi = any(w in STRONG_HINDI_WORDS for w in words)
+            if not has_strong_hi and (wav_dur <= 2.8 or len(words) <= 4):
+                en_body, en_elapsed = self._call_groq_stt(in_path, language="en", prompt=prompt)
+                en_text = (en_body.get("text") or "").strip()
+                elapsed = round(elapsed + en_elapsed, 3)
+                # Accept English re-check if it isn't fragmented single-letter spelling like "G-H-R"
+                if en_text and not re.search(r"\b[A-Za-z]-[A-Za-z]\b", en_text):
+                    text = en_text
+                    norm_lang = "en"
+
         return TranscriptResult(
-            text=(body.get("text") or "").strip(),
+            text=text,
             language=norm_lang,
             language_probability=1.0,
             elapsed_s=elapsed,
