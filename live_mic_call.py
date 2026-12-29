@@ -6,6 +6,9 @@ Supports BOTH:
   - Mode #1 Dynamic User-Provided Questions (Name Confirm -> Custom Questions -> Counter-Q & Retry):
       ./.venv/bin/python live_mic_call.py --stt groq --custom-qa
       ./.venv/bin/python live_mic_call.py --stt groq --questions-file my_questions.json --candidate "Rahul"
+  - Mode #2 Intelligent Adaptive Interview (Mixed Provided OR Auto JD+Qdrant Questions + Follow-Ups):
+      ./.venv/bin/python live_mic_call.py --stt groq --mode intelligent --resume-id 399 [--jd-file /path/to/jd.pdf]
+      ./.venv/bin/python live_mic_call.py --stt groq --mode intelligent --questions-file mixed_questions.json --resume-id 399
 """
 
 import argparse
@@ -30,8 +33,14 @@ from app.voice_bot.dynamic_qa import (
     DynamicQAOrchestrator,
     load_screening_template,
 )
+from app.voice_bot.intelligent_qa import (
+    IntelligentCallConfig,
+    IntelligentQABrain,
+    IntelligentQAOrchestrator,
+)
 from app.voice_bot.live_mic import StreamingSileroVAD, capture_speech_turn, play_wav
 from app.voice_bot.pre_call_planner import build_pre_call_plan
+from app.voice_bot.question_planner import build_mixed_interview_plan, load_jd_requirement
 from app.voice_bot.voice_pipeline import (
     DEVANAGARI_RE,
     GROQ_CHAT_URL,
@@ -136,13 +145,18 @@ def _collect_interactive_questions() -> tuple[str, str, list[CustomQuestion]]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live interactive mic call with Priya")
     parser.add_argument("--stt", choices=["local_cpu", "groq"], default=None, help="STT backend override")
+    parser.add_argument("--mode", choices=["auto", "r1", "dynamic", "intelligent"], default="auto", help="Call engine mode (Mode #2 = intelligent)")
     parser.add_argument("--lang", choices=["auto", "en", "hi"], default="auto", help="Speech recognition language mode (default: auto for EN/HI/Hinglish)")
-    parser.add_argument("--skip-lang-check", action="store_true", help="Skip Turn-1 'English, Hindi, or both?' check in Mode #1")
-    parser.add_argument("--resume-id", type=str, default=None, help="Optional Qdrant resume_id for personalized call")
+    parser.add_argument("--skip-lang-check", action="store_true", help="Skip Turn-1 'English, Hindi, or both?' check in Mode #1/#2")
+    parser.add_argument("--resume-id", type=str, default=None, help="Optional Qdrant resume_id for personalized call & JD skill comparison")
+    parser.add_argument("--jd-file", type=str, default=None, help="Optional JD file (.pdf, .json, .txt) — skills & facts auto-extracted")
+    parser.add_argument("--jd-text", type=str, default=None, help="Optional raw JD text snippet")
+    parser.add_argument("--mix-strategy", choices=["interleaved", "given"], default="interleaved", help="Mode #2 question ordering")
+    parser.add_argument("--num-questions", type=int, default=6, help="Number of auto-generated Mode #2 questions when none supplied")
     parser.add_argument("--custom-qa", action="store_true", help="Run Mode #1 Dynamic Custom Questions interactively")
-    parser.add_argument("--questions-file", type=str, default=None, help="JSON file of custom questions for Mode #1")
+    parser.add_argument("--questions-file", type=str, default=None, help="JSON file of custom or Mode #2 mixed questions")
     parser.add_argument("--template-id", type=str, default=None, help="Load saved custom questions template from Postgres (e.g. tpl_dynamic_custom)")
-    parser.add_argument("--candidate", type=str, default=None, help="Candidate name for Mode #1 confirmation")
+    parser.add_argument("--candidate", type=str, default=None, help="Candidate name for confirmation")
     parser.add_argument("--text-audio", action="store_true", help="Type candidate replies in terminal and convert to WAV audio -> STT -> Brain (office-silent mode)")
     parser.add_argument("--no-speaker", action="store_true", help="Skip speaker playback (print only)")
     args = parser.parse_args()
@@ -152,39 +166,86 @@ def main() -> None:
     out_dir = base_dir / "samples" / "call_runs" / call_id
 
     init_db()
-    use_dynamic_qa = bool(args.custom_qa or args.questions_file or args.template_id)
+    use_intelligent_qa = (
+        args.mode == "intelligent"
+        or (args.mode == "auto" and bool(args.jd_file or args.jd_text) and not args.custom_qa)
+    )
+    use_dynamic_qa = (not use_intelligent_qa) and (
+        args.mode == "dynamic" or bool(args.custom_qa or args.questions_file or args.template_id)
+    )
 
+    jd_req, jd_resp = load_jd_requirement(jd_file=args.jd_file, jd_text=args.jd_text)
+    if args.jd_file or args.jd_text:
+        print(f"[JD] Loaded role={jd_req.role} | must_have={jd_req.must_have_skills}")
+
+    profile = None
     plan = None
     candidate_id = "cand_live_mic"
     if args.resume_id:
         loader = QdrantContextLoader()
         try:
             profile = loader.load_by_resume_id(args.resume_id)
-            plan = build_pre_call_plan(profile, DEFAULT_GENAI_JD)
+            plan = build_pre_call_plan(profile, jd_req)
             candidate_id = profile.candidate_id
-            print(f"[Qdrant] Loaded resume_id={args.resume_id} ({profile.name}) | Gaps={plan.missing_must_have}")
+            print(
+                f"[Qdrant] Loaded resume_id={args.resume_id} ({profile.name}) | "
+                f"Matched={plan.matched_must_have} | Gaps={plan.missing_must_have}"
+            )
         finally:
             loader.close()
 
+    intel_config = None
     dyn_config = None
-    if use_dynamic_qa:
+    if use_intelligent_qa:
+        provided_qs = None
+        if args.questions_file:
+            provided_qs = json.loads(Path(args.questions_file).read_text(encoding="utf-8"))
+        elif args.custom_qa:
+            _, _, custom_qs = _collect_interactive_questions()
+            provided_qs = [q.to_dict() for q in custom_qs]
+
+        cand_name = args.candidate or (profile.name if profile else "Rahul Verma")
+        print("[Planner] Building Mode #2 mixed interview plan...", flush=True)
+        planned = build_mixed_interview_plan(
+            job=jd_req,
+            candidate=profile,
+            provided_questions=provided_qs,
+            extra_responsibilities=jd_resp,
+            mix_strategy=args.mix_strategy,
+            target_count=args.num_questions,
+        )
+        print(f"[Planner] source={planned.source_mode} | {len(planned.topics)} topics:")
+        for t in planned.topics:
+            cond = f" | trigger_if={t.trigger_if}" if t.trigger_if else ""
+            print(f"  - [{t.id} | {t.category} | max_fu={t.max_follow_ups}{cond}] {t.question}")
+
+        intel_config = IntelligentCallConfig(
+            plan=planned,
+            candidate_name=cand_name,
+            template_id=args.template_id or f"tpl_mode2_{planned.source_mode}",
+            candidate_id=candidate_id,
+            resume_id=profile.resume_id if profile else None,
+            phones=profile.phones if profile else ["+919800000001"],
+            ask_language_preference=not args.skip_lang_check,
+        )
+    elif use_dynamic_qa:
         if args.template_id:
             questions = load_screening_template(args.template_id)
             cand_name = args.candidate or (plan.candidate.name if plan else "Rahul Verma")
-            role_name = plan.job.role if plan else "Python Developer"
+            role_name = plan.job.role if plan else jd_req.role
             print(f"[Postgres] Loaded template={args.template_id} ({len(questions)} questions)")
         elif args.questions_file:
             raw_qs = json.loads(Path(args.questions_file).read_text(encoding="utf-8"))
             questions = [CustomQuestion.from_dict(item, i) for i, item in enumerate(raw_qs, 1)]
             cand_name = args.candidate or (plan.candidate.name if plan else "Rahul Verma")
-            role_name = plan.job.role if plan else "GenAI / Python Developer"
+            role_name = plan.job.role if plan else jd_req.role
         else:
             cand_name, role_name, questions = _collect_interactive_questions()
         dyn_config = DynamicCallConfig(
             candidate_name=cand_name,
             role=role_name,
-            company="Intileo Technologies",
-            job_facts=plan.job.to_facts_text() if plan else DEFAULT_GENAI_JD.to_facts_text(),
+            company=jd_req.company,
+            job_facts=plan.job.to_facts_text() if plan else jd_req.to_facts_text(),
             questions=questions,
             template_id=args.template_id or "tpl_dynamic_custom",
             candidate_id=candidate_id,
@@ -197,10 +258,22 @@ def main() -> None:
     vad = None if args.text_audio else StreamingSileroVAD()
     stt = build_stt_engine(args.stt)
     tts = PiperTTS()
-    brain = DynamicQABrain() if use_dynamic_qa else GroqBrain()
 
     stt_lang = None if args.lang == "auto" else args.lang
-    if use_dynamic_qa and dyn_config is not None:
+    if use_intelligent_qa and intel_config is not None:
+        brain = IntelligentQABrain()
+        orch = IntelligentQAOrchestrator(
+            call_id=call_id,
+            config=intel_config,
+            brain=brain,
+            tts=tts,
+            audio_out_dir=out_dir,
+            stt=stt,
+            stt_language=stt_lang,
+        )
+        mode_label = f"Mode#2 Intelligent ({intel_config.plan.source_mode})"
+    elif use_dynamic_qa and dyn_config is not None:
+        brain = DynamicQABrain()
         orch = DynamicQAOrchestrator(
             call_id=call_id,
             config=dyn_config,
@@ -210,7 +283,9 @@ def main() -> None:
             stt=stt,
             stt_language=stt_lang,
         )
+        mode_label = "Mode#1 DynamicQA"
     else:
+        brain = GroqBrain()
         orch = ScreeningCallOrchestrator(
             call_id=call_id,
             candidate_id=candidate_id,
@@ -221,13 +296,18 @@ def main() -> None:
             plan=plan,
             stt_language=stt_lang,
         )
+        mode_label = "R1"
 
     try:
         greeting_wav = orch.start()
-        greeting_text = orch.last_bot_text if use_dynamic_qa else (plan.greeting_en if plan else GREETING_TEXT_EN)
+        greeting_text = (
+            orch.last_bot_text
+            if (use_dynamic_qa or use_intelligent_qa)
+            else (plan.greeting_en if plan else GREETING_TEXT_EN)
+        )
         input_mode = "Text->WAV->STT" if args.text_audio else "Mic"
         print("\n" + "=" * 80)
-        print(f"LIVE CALL STARTED (call_id={call_id} | mode={'Mode#1 DynamicQA' if use_dynamic_qa else 'R1'} | STT={stt.model_size} | input={input_mode})")
+        print(f"LIVE CALL STARTED (call_id={call_id} | mode={mode_label} | STT={stt.model_size} | input={input_mode})")
         if args.text_audio:
             print("Type candidate reply after Priya prompts (prefix 'hi:' to force Hindi TTS, or 'exit' to stop).")
         else:

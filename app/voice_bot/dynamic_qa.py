@@ -329,12 +329,18 @@ class DynamicQABrain:
             payload["reasoning_effort"] = "low"
 
         t0 = time.perf_counter()
-        resp = self.client.post(GROQ_CHAT_URL, json=payload)
-        if resp.status_code == 429:
-            wait_s = min(float(resp.headers.get("retry-after", "3.0")) + 0.3, 10.0)
-            time.sleep(wait_s)
+        resp: httpx.Response | None = None
+        for attempt in range(4):
             t0 = time.perf_counter()
             resp = self.client.post(GROQ_CHAT_URL, json=payload)
+            if resp.status_code not in {429, 503}:
+                break
+            wait_s = min(
+                max(float(resp.headers.get("retry-after", "3.0")), 2.0 * (attempt + 1)) + 0.4,
+                20.0,
+            )
+            time.sleep(wait_s)
+        assert resp is not None
         resp.raise_for_status()
         elapsed = round(time.perf_counter() - t0, 3)
 
