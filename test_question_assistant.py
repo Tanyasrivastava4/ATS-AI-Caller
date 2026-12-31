@@ -1,9 +1,10 @@
 """
-Verification Suite for Dynamic-Prompting Multi-Turn AI Assistant & Uploaded Resume Support:
-  1. Proactive greeting/questioning (`opening_prompt` + `"hi"` -> ASK_USER)
-  2. Strict `"technical only"` request -> 100% technical questions (0 behavioral/conditional)
-  3. Multi-turn follow-up adding behavioral + conditional + recruiter's own typed question
-  4. Uploaded Resume file (`load_candidate_from_file`) + JD comparison -> tailored gap/project plan
+Verification Suite for Semantic Dynamic-Prompting AI Assistant & Uploaded Resume Support:
+  1. Minimal clean opening (`opening_prompt` has no upfront option dump)
+  2. Broad request ("provide technical questions for this jd") -> asks clarifying question options (`ASK_USER`)
+  3. Typo + missing spaces ("technicalbehavioural only 4 qstns") -> generates ONLY technical & behavioral
+  4. Hinglish / multilingual follow-up ("sirf ek conditional sawal aur meri line add karo: Aapka notice period kya hai?")
+  5. Uploaded Resume file (`load_candidate_from_file`) + JD comparison -> tailored gap/project plan
 """
 
 import sys
@@ -32,37 +33,41 @@ def main() -> None:
     )
 
     assistant = QuestionAssistant(job=mkt_jd, extra_responsibilities=mkt_resp)
-    print("=== Opening Prompt ===")
-    print(assistant.opening_prompt())
+    opening = assistant.opening_prompt()
+    print("=== Opening Prompt (Minimal) ===")
+    print(opening)
+    assert "1. Technical" not in opening, "Opening should stay minimal before user asks"
 
-    # 1. Greeting triggers proactive ASK_USER
-    t0 = assistant.step("hi")
+    # 1. Broad request asks user what types/mix they want
+    t0 = assistant.step("Provide technical questions from this JD")
+    print(f"\n[Turn 1 - Clarifies First ({t0.action})]:\n{t0.assistant_message}")
     assert t0.action == "ASK_USER" and not t0.topics, t0
-    print(f"\n[Turn 1 - ASK_USER OK]: {t0.assistant_message[:120]}...")
 
-    # 2. Strict "technical only"
-    t1 = assistant.step("Provide 4 technical questions only for this JD.")
-    print(f"\n[Turn 2 - Technical Only] AI: {t1.assistant_message}")
+    time.sleep(1.0)
+
+    # 2. Typo + NO spaces ("technicalbehavioural")
+    t1 = assistant.step("give 4 technicalbehavioural qstns")
+    print(f"\n[Turn 2 - Typo + No-Space 'technicalbehavioural'] AI: {t1.assistant_message}")
     for q in t1.topics:
         print(f"  - [{q.category}] {q.question}")
+    cats1 = {q.category for q in t1.topics}
     assert t1.action == "GENERATED" and len(t1.topics) >= 3, t1
-    assert all(q.category == "technical" for q in t1.topics), f"Expected ONLY technical, got: {[q.category for q in t1.topics]}"
-
-    time.sleep(0.5)
-
-    # 3. Multi-turn mix expansion + user's own typed question
-    t2 = assistant.step(
-        "Keep the technical questions, add 1 behavioral question, 1 conditional scenario question, "
-        "and add my own question: What is your current notice period and location?"
-    )
-    print(f"\n[Turn 3 - Added Beh + Cond + Custom] AI: {t2.assistant_message}")
-    for q in t2.topics:
-        print(f"  - [{q.category}] {q.question}")
-    cats = {q.category for q in t2.topics}
-    assert "technical" in cats and ("behavioral" in cats or "conditional" in cats), cats
-    assert any("notice" in q.question.lower() for q in t2.topics), t2.topics
+    assert cats1 <= {"technical", "behavioral"} and len(cats1) == 2, f"Expected technical+behavioral, got {cats1}"
 
     time.sleep(2.0)
+
+    # 3. Hinglish follow-up adding conditional + custom question
+    t2 = assistant.step(
+        "isme 1 conditional situational sawal add karo, aur mera ek custom question bhi add karo: Aapka notice period kitna hai?"
+    )
+    print(f"\n[Turn 3 - Hinglish Add Conditional + Custom] AI: {t2.assistant_message}")
+    for q in t2.topics:
+        print(f"  - [{q.category}] {q.question}")
+    cats2 = {q.category for q in t2.topics}
+    assert "conditional" in cats2 and "technical" in cats2, cats2
+    assert any("notice" in q.question.lower() for q in t2.topics), t2.topics
+
+    time.sleep(2.5)
 
     # 4. Uploaded Resume File + JD AI Assistant Scenario
     sample_resume = """Sneha Nair
@@ -100,7 +105,7 @@ Projects:
     finally:
         resume_path.unlink(missing_ok=True)
 
-    print("\n[PASS] Dynamic-Prompting AI Assistant & Uploaded Resume Checks Passed!")
+    print("\n[PASS] Semantic Multilingual/Typo-Tolerant AI Assistant & Uploaded Resume Checks Passed!")
 
 
 if __name__ == "__main__":

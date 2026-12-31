@@ -1,25 +1,25 @@
 """
 Dynamic-Prompting Multi-Turn AI Assistant (`question_assistant.py`).
 
-Lets a recruiter or hiring manager collaborate conversationally with the AI BEFORE
-starting a call or saving a screening template:
-  - Asks proactive guiding questions when requirements are open-ended
-  - Dynamically builds the system prompt from ONLY what is needed:
-      * Strict category lock (e.g. "technical only", "behavioral + conditional", or "mix of all")
-      * JD-only vs JD + Resume gap/project comparison (from Qdrant OR uploaded resume file)
-      * Complexity adjustments ("harder", "simpler", "for fresher", "senior trade-offs")
-      * User-typed manual questions mixed cleanly with AI-generated questions
-  - Outputs a conversational reply + validated PlannedInterview ready for Mode #2 calls.
+Lets a recruiter or hiring manager collaborate conversationally in ANY phrasing or
+language (handling typos, missing spaces like `technicalbehavioural`, Hindi/Hinglish):
+  1. Minimal opening greeting — waits for user to ask first before showing options.
+  2. Semantic Intent Classifier (`DIRECTIVE_PARSE_PROMPT`) understands noisy text,
+     fused words, typos, and Hindi/Hinglish, and clarifies category choice when open-ended.
+  3. Dynamically builds the system prompt from ONLY relevant context blocks:
+      * Strict category lock ("technical only", "technical+behavioral", "mix of all", etc.)
+      * JD-only vs JD + Resume gap/project comparison (Qdrant OR uploaded resume file)
+      * Complexity shifts & recruiter-typed manual questions mixed cleanly
 """
 
 from dataclasses import dataclass
 import json
-import re
 from typing import Any
 
 from app.voice_bot.context_loader import CandidateProfile, JobRequirement
 from app.voice_bot.pre_call_planner import PreCallPlan, build_pre_call_plan
 from app.voice_bot.question_planner import (
+    VALID_CATEGORIES,
     InterviewTopic,
     PlannedInterview,
     _build_stt_terms,
@@ -35,6 +35,37 @@ CATEGORY_DESCRIPTIONS = {
     "logistics": '"logistics": Practical checks like notice period, CTC, location/relocation, or work mode.',
 }
 
+DIRECTIVE_PARSE_PROMPT = """You are a semantic intent parser for an HR Interview Question AI Assistant.
+The recruiter may write with typos (e.g. "techncial", "behavorial"), NO spaces (e.g. "technicalbehavioural", "techcond"), Hinglish ("sirf technical sawal do", "dono mix chahiye"), Hindi (Devanagari), or any other language.
+
+STATE:
+- Has draft questions already: {has_draft}
+- Current draft categories: {current_categories}
+- Recent chat context:
+{recent_chat}
+
+CURRENT RECRUITER MESSAGE:
+"{user_message}"
+
+Classify into ONE `intent`:
+1. "APPROVE": ONLY if `has_draft` is true and recruiter approves/confirms/says done/yes/save/start.
+2. "ASK_TYPE_CLARIFICATION": ONLY when `has_draft` is false AND recruiter has NOT confirmed a complete final choice yet:
+   - e.g., greeting ("hi", "hello"), vague ("prepare questions", "give questions from this JD", "prepare questions from JD and resume"),
+   - OR asked broadly for one area without specifying "only" or a mix (e.g. "provide technical questions for this JD", "can you give technical questions") -> set `suggested_categories` to what they mentioned (e.g. `["technical"]`) and ask cleanly whether they want ONLY that type, or a mix with behavioral/conditional/custom!
+   - IMPORTANT: Do NOT choose ASK_TYPE_CLARIFICATION if they ALREADY said "only" / "sirf" / "strictly" (e.g. "technical only", "4 technical questions only", "sirf technical"), OR asked for a mix/multiple types (e.g. "technicalbehavioural", "mix of technical and behavioral", "all types", "everything"), OR typed their own custom question directly (`"add: ..."`), OR already replied to a clarification question!
+3. "GENERATE": `has_draft` is false and intent is clear enough to generate now (strict single category with "only/sirf", multiple combined like "technicalbehavioural", "mix", "all", or answering clarification).
+4. "EDIT_OR_ADD": `has_draft` is true and recruiter wants to add categories/questions, refine complexity, swap/delete questions, regenerate, or type custom questions.
+
+Also extract:
+- `requested_categories`: list from ["technical","behavioral","conditional","logistics"] mentioned/implied (infer accurately across typos, missing spaces like "technicalbehavioural" -> ["technical","behavioral"], Hindi "तकनीकी" -> ["technical"], "व्यावहारिक" -> ["behavioral"], "परिस्थितिजन्य/situational" -> ["conditional"], "mix/all/everything" -> ["technical","behavioral","conditional"]).
+- `keep_existing`: boolean (true when editing/adding onto existing draft; false if replacing all).
+- `requested_count`: integer if recruiter stated a number of questions, else null.
+- `reply_language`: short language name/code matching the recruiter's message ("English", "Hindi", "Hinglish", etc.).
+- `clarification_message`: If `intent == "ASK_TYPE_CLARIFICATION"`, write a concise, friendly reply in `reply_language` asking what question types they want (1. Technical/domain only, 2. Behavioral, 3. Conditional/situational, 4. Mix of types, or type their own questions). Else empty string "".
+
+Return ONLY valid JSON:
+{"intent":"APPROVE|ASK_TYPE_CLARIFICATION|GENERATE|EDIT_OR_ADD","requested_categories":["technical"],"keep_existing":true,"requested_count":null,"reply_language":"English","clarification_message":""}"""
+
 ASSISTANT_SYSTEM_HEADER = """You are an intelligent, conversational AI Interview Assistant helping a recruiter prepare screening questions for Priya (AI Recruiter).
 
 JOB DESCRIPTION:
@@ -46,21 +77,20 @@ JOB DESCRIPTION:
 {dynamic_rules_section}
 
 RESPONSE RULES:
-1. Respond naturally and helpfully to the recruiter in `assistant_message` (concise, friendly, max 2-3 sentences).
-   - After generating or updating questions, proactively ask ONE helpful follow-up question offering relevant next options: specifically mention whether they want to add missing categories (like behavioral or conditional/situational if they only picked technical), adjust complexity, or add/type their own question!
-   - If the recruiter has NOT given enough direction yet (just said "hi" or "help") or asks a question about what options are available, set `action="ASK_USER"`, keep `questions` as-is (do not invent unrequested questions), and politely ask what mix/complexity they want!
+1. Reply in `{reply_language}` (matching the recruiter's language) inside `assistant_message` (concise, friendly, 1-2 sentences).
+   - After generating or updating questions, ask ONE helpful follow-up question (e.g., whether they want to add missing types like behavioral/conditional/situational, adjust complexity, or add their own typed question).
 2. Schema for each item in `questions`:
    - `id`: short snake_case slug (keep existing IDs when editing existing questions)
    - `category`: strictly one of {allowed_categories_json}
-   - `question`: short, natural spoken sentence (15-25 words max, TTS-friendly, no markdown)
+   - `question`: short, natural spoken sentence (15-25 words max for phone/voice interview, no markdown)
    - `answer_criteria`: concrete elements expected in a good answer
-   - `follow_up_hint`: 1-line hint for follow-up probing (or empty for simple logistics)
+   - `follow_up_hint`: 1-line hint for follow-up probing
    - `trigger_if`: optional conditional rule string, or null
    - `max_follow_ups`: integer 0-2 (0 for simple logistics, 1-2 for technical/behavioral/conditional)
-3. Stay 100% inside THIS JD's actual domain/industry (and THIS candidate's resume if provided).
+3. Stay 100% inside THIS JD's actual domain/industry (and THIS candidate's resume if provided). Handle any typos, missing spaces, or non-English requests gracefully.
 
 Return ONLY valid JSON:
-{"action":"ASK_USER|GENERATED|UPDATED","assistant_message":"...","questions":[{"id":"...","category":"technical","question":"...","answer_criteria":"...","follow_up_hint":"...","trigger_if":null,"max_follow_ups":1}]}"""
+{"action":"GENERATED|UPDATED","assistant_message":"...","questions":[{"id":"...","category":"technical","question":"...","answer_criteria":"...","follow_up_hint":"...","trigger_if":null,"max_follow_ups":1}]}"""
 
 
 @dataclass
@@ -73,64 +103,50 @@ class AssistantTurnResult:
     plan: PlannedInterview | None = None
 
 
-def _parse_assistant_directives(
+def _parse_assistant_directives_semantic(
     user_message: str,
     existing_topics: list[InterviewTopic],
+    history: list[dict[str, str]],
 ) -> dict[str, Any]:
-    """Infer dynamic prompt constraints (categories, counts, mode) from recruiter's natural input."""
-    low = user_message.lower().strip()
-    mentioned: list[str] = []
-    if re.search(r"\b(tech|technical|domain|skill|skills|coding)\b", low):
-        mentioned.append("technical")
-    if re.search(r"\b(behav|behavioral|behavioural)\b", low):
-        mentioned.append("behavioral")
-    if re.search(r"\b(cond|conditional|situational|scenario|what-if|what if)\b", low):
-        mentioned.append("conditional")
-    if re.search(r"\b(logistics|notice|ctc|salary|location|relocat)\b", low):
-        mentioned.append("logistics")
+    """Use LLM semantic intent classification so typos, missing spaces, & non-English work reliably."""
+    recent_chat = "\n".join(
+        f"{m['role'].upper()}: {m['content']}" for m in history[-4:]
+    ) or "(None yet)"
+    current_cats = list(dict.fromkeys(t.category for t in existing_topics))
+    sys_prompt = (
+        DIRECTIVE_PARSE_PROMPT
+        .replace("{has_draft}", "true" if existing_topics else "false")
+        .replace("{current_categories}", json.dumps(current_cats))
+        .replace("{recent_chat}", recent_chat)
+        .replace("{user_message}", user_message.replace('"', '\\"'))
+    )
+    parsed = _groq_json_call(sys_prompt, "Parse the recruiter intent and categories accurately.", max_tokens=280)
 
-    wants_mix = bool(re.search(r"\b(mix|mixed|everything|all types|all categories|combine)\b", low))
-    wants_add = bool(re.search(r"\b(add|also|include|plus|along with|type my own|my own)\b", low))
+    raw_cats = parsed.get("requested_categories") or []
+    clean_cats = [str(c).strip().lower() for c in raw_cats if str(c).strip().lower() in VALID_CATEGORIES]
+    if not clean_cats:
+        clean_cats = current_cats if existing_topics else ["technical", "behavioral", "conditional"]
 
-    if wants_mix:
-        allowed = ["technical", "behavioral", "conditional"]
-        strict_note = "Include a balanced mix of technical, behavioral, and conditional/situational questions."
-    elif mentioned:
-        if existing_topics and wants_add:
-            existing_cats = [t.category for t in existing_topics]
-            allowed = list(dict.fromkeys(existing_cats + mentioned))
-            strict_note = (
-                f"Recruiter asked to keep/add categories. Allowed categories: {allowed}. "
-                f"Specifically include new questions for: {mentioned}."
-            )
-        else:
-            allowed = mentioned
-            strict_note = (
-                f"STRICT CATEGORY LOCK: Recruiter explicitly requested ONLY {allowed}. "
-                f"Generate ONLY categories in {allowed}; DO NOT include any other category!"
-            )
+    keep_existing = bool(parsed.get("keep_existing", bool(existing_topics)))
+    if existing_topics and keep_existing:
+        allowed = list(dict.fromkeys(current_cats + clean_cats))
     else:
-        if existing_topics:
-            allowed = list(dict.fromkeys(t.category for t in existing_topics))
-            strict_note = "Apply the recruiter's refinement feedback cleanly while keeping untouched questions intact."
-        else:
-            allowed = ["technical", "behavioral", "conditional"]
-            strict_note = (
-                "Recruiter did not restrict to one category — if generating questions, cover a smart mix of "
-                "technical, behavioral, and conditional/situational questions (or ask clarifying options if their request is only a greeting)."
-            )
+        allowed = list(dict.fromkeys(clean_cats))
 
-    count_match = re.search(r"\b(\d{1,2})\s*(?:total\s*)?(?:questions?|qs?|technical|behavioral|behavioural|conditional|situational)\b", low)
-    explicit_count = int(count_match.group(1)) if count_match else None
-    if explicit_count is not None:
-        explicit_count = max(1, min(12, explicit_count))
+    req_count = parsed.get("requested_count")
+    if isinstance(req_count, (int, float)):
+        req_count = max(1, min(12, int(req_count)))
+    else:
+        req_count = None
 
     return {
+        "intent": str(parsed.get("intent") or ("EDIT_OR_ADD" if existing_topics else "GENERATE")).upper(),
+        "requested_categories": clean_cats,
         "allowed_categories": allowed,
-        "explicit_mentioned": mentioned,
-        "strict_note": strict_note,
-        "explicit_count": explicit_count,
-        "wants_mix": wants_mix,
+        "keep_existing": keep_existing,
+        "requested_count": req_count,
+        "reply_language": str(parsed.get("reply_language") or "English").strip() or "English",
+        "clarification_message": str(parsed.get("clarification_message") or "").strip(),
     }
 
 
@@ -140,11 +156,11 @@ def _build_dynamic_assistant_prompt(
     candidate: CandidateProfile | None,
     pre_plan: PreCallPlan | None,
     topics: list[InterviewTopic],
-    user_message: str,
+    directives: dict[str, Any],
 ) -> tuple[str, list[str]]:
     """Assemble a tailored system prompt containing ONLY relevant JD, Resume, Draft, and Category blocks."""
-    directives = _parse_assistant_directives(user_message, topics)
     allowed = directives["allowed_categories"]
+    req_cats = directives["requested_categories"]
 
     resp_block = f"- Key Responsibilities: {extra_responsibilities[:600]}" if extra_responsibilities else ""
 
@@ -166,18 +182,33 @@ def _build_dynamic_assistant_prompt(
     else:
         draft_section = "CURRENT DRAFT QUESTIONS: None yet."
 
+    if not topics:
+        strict_note = (
+            f"STRICT CATEGORY LOCK: Recruiter requested categories {req_cats}. "
+            f"Generate ONLY categories in {allowed}; DO NOT include unrequested categories!"
+        )
+    elif directives["keep_existing"]:
+        strict_note = (
+            f"Keep untouched existing questions intact, and apply recruiter edits / additions "
+            f"(focus categories: {req_cats}). Allowed categories: {allowed}."
+        )
+    else:
+        strict_note = (
+            f"Recruiter asked to replace/set categories to {allowed}. Generate cleanly within {allowed}."
+        )
+
     cat_guide = "\n  ".join(CATEGORY_DESCRIPTIONS[c] for c in allowed if c in CATEGORY_DESCRIPTIONS)
     count_rule = (
-        f"- Requested count hint: target ~{directives['explicit_count']} questions as asked."
-        if directives["explicit_count"]
-        else "- Default count if generating fresh: 5-6 questions unless recruiter specified otherwise."
+        f"- Requested count hint: target ~{directives['requested_count']} questions as requested."
+        if directives["requested_count"]
+        else "- Default count if generating fresh: 4-6 questions unless recruiter specified otherwise."
     )
     dynamic_rules_section = (
         "DYNAMIC GENERATION / EDIT CONSTRAINTS FOR THIS TURN:\n"
-        f"- {directives['strict_note']}\n"
+        f"- {strict_note}\n"
         f"{count_rule}\n"
         f"- Allowed Categories Guide:\n  {cat_guide}\n"
-        "- If recruiter types custom/manual question(s) (e.g. 'add: ...' or 'include my question ...'), add them cleanly using their wording with appropriate category and criteria while keeping existing approved questions."
+        "- If recruiter types custom/manual question(s) in any language (even with typos or missing spaces), add them cleanly using their intent while preserving approved questions."
     )
 
     prompt = (
@@ -187,13 +218,14 @@ def _build_dynamic_assistant_prompt(
         .replace("{resume_section}", resume_section)
         .replace("{draft_section}", draft_section)
         .replace("{dynamic_rules_section}", dynamic_rules_section)
+        .replace("{reply_language}", directives["reply_language"])
         .replace("{allowed_categories_json}", json.dumps(allowed))
     )
     return prompt, allowed
 
 
 class QuestionAssistant:
-    """Interactive multi-turn AI Assistant using dynamic prompting over JD + optional Resume."""
+    """Interactive multi-turn AI Assistant using semantic intent detection + dynamic prompting."""
 
     def __init__(
         self,
@@ -215,23 +247,18 @@ class QuestionAssistant:
         self.pre_plan = build_pre_call_plan(candidate, self.job)
 
     def opening_prompt(self) -> str:
-        """Return initial proactive greeting asking recruiter how they want questions built."""
+        """Clean initial prompt — lets user speak/ask first without dumping all options upfront."""
         if self.candidate:
-            gaps = ", ".join(self.pre_plan.missing_must_have[:5]) if self.pre_plan and self.pre_plan.missing_must_have else "None"
+            gaps = ", ".join(self.pre_plan.missing_must_have[:4]) if self.pre_plan and self.pre_plan.missing_must_have else "None"
             cand_note = (
-                f"\nCandidate resume loaded: **{self.candidate.name}** "
-                f"(Matched skills: {', '.join(self.pre_plan.matched_must_have) or 'None'} | Gaps: {gaps})."
+                f" along with **{self.candidate.name}**'s resume "
+                f"(Matched: {', '.join(self.pre_plan.matched_must_have) or 'None'} | Gaps: {gaps})"
             )
         else:
-            cand_note = "\n(No candidate resume loaded — questions will be tailored strictly to the JD.)"
-
+            cand_note = ""
         return (
-            f"I loaded the JD for **{self.job.role}** ({len(self.job.must_have_skills)} must-have skills).{cand_note}\n"
-            "How would you like to build the interview questions?\n"
-            "  1. Technical / domain questions only\n"
-            "  2. Behavioral or Conditional / Situational questions only\n"
-            "  3. Mix of Technical + Behavioral + Conditional/Situational\n"
-            "  4. Tailor specifically around the JD vs Resume gaps, OR type your own questions directly (e.g. 'add: ...')"
+            f"I loaded the JD for **{self.job.role}** ({len(self.job.must_have_skills)} must-have skills){cand_note}.\n"
+            "What would you like me to prepare? (Ask in English, Hindi, or Hinglish — or type your own questions.)"
         )
 
     def current_plan(self, mix_strategy: str = "given") -> PlannedInterview | None:
@@ -251,7 +278,7 @@ class QuestionAssistant:
         )
 
     def step(self, user_message: str) -> AssistantTurnResult:
-        """Process one conversational turn from the recruiter with dynamically assembled prompting."""
+        """Process one conversational turn using semantic intent parsing + dynamically assembled prompt."""
         clean = user_message.strip()
         if not clean:
             return AssistantTurnResult(
@@ -261,8 +288,10 @@ class QuestionAssistant:
                 plan=self.current_plan(),
             )
 
-        low = clean.lower()
-        if self.topics and low in {"yes", "y", "ok", "approve", "start", "save", "done"}:
+        directives = _parse_assistant_directives_semantic(clean, self.topics, self.history)
+        intent = directives["intent"]
+
+        if intent == "APPROVE" and self.topics:
             self.approved = True
             return AssistantTurnResult(
                 action="APPROVED",
@@ -271,12 +300,21 @@ class QuestionAssistant:
                 plan=self.current_plan(),
             )
 
-        if not self.topics and low in {"hi", "hello", "hey", "help", "?"}:
+        if intent == "ASK_TYPE_CLARIFICATION":
+            clarify_msg = directives["clarification_message"] or (
+                f"Sure! For **{self.job.role}**, what type of questions would you like?\n"
+                "  1. Technical / domain questions only\n"
+                "  2. Behavioral questions\n"
+                "  3. Conditional / situational scenarios\n"
+                "  4. Mix of all types (or type your own questions directly)"
+            )
+            self.history.append({"role": "recruiter", "content": clean})
+            self.history.append({"role": "ai_assistant", "content": clarify_msg})
             return AssistantTurnResult(
                 action="ASK_USER",
-                assistant_message=self.opening_prompt(),
-                topics=[],
-                plan=None,
+                assistant_message=clarify_msg,
+                topics=list(self.topics),
+                plan=self.current_plan(),
             )
 
         sys_prompt, allowed = _build_dynamic_assistant_prompt(
@@ -285,7 +323,7 @@ class QuestionAssistant:
             candidate=self.candidate,
             pre_plan=self.pre_plan,
             topics=self.topics,
-            user_message=clean,
+            directives=directives,
         )
 
         recent_hist = "\n".join(
@@ -312,14 +350,14 @@ class QuestionAssistant:
             if topic.category in allowed_set or self.topics:
                 parsed_topics.append(topic)
 
-        if action != "ASK_USER" and parsed_topics:
+        if parsed_topics:
             self.topics = parsed_topics
 
         self.history.append({"role": "recruiter", "content": clean})
         self.history.append({"role": "ai_assistant", "content": assistant_msg})
 
         return AssistantTurnResult(
-            action=action if action in {"ASK_USER", "GENERATED", "UPDATED"} else "GENERATED",
+            action=action if action in {"GENERATED", "UPDATED"} else "GENERATED",
             assistant_message=assistant_msg or "Updated your question list. Want any changes, or say 'approve' to lock these in?",
             topics=list(self.topics),
             plan=self.current_plan(),
