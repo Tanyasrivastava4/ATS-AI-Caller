@@ -27,6 +27,7 @@ from app.voice_bot.context_loader import (
     DEFAULT_GENAI_JD,
     CandidateProfile,
     JobRequirement,
+    parse_indian_phones,
 )
 from app.voice_bot.pre_call_planner import PreCallPlan, build_pre_call_plan
 from app.voice_bot.voice_pipeline import GROQ_CHAT_URL
@@ -48,7 +49,19 @@ RULES:
 Return ONLY valid JSON:
 {"role":"...","company":"Intileo Technologies","work_mode":"...","location":"...","budget_lpa_min":0,"budget_lpa_max":0,"max_notice_days":60,"min_exp_years":2.0,"must_have_skills":[],"nice_to_have_skills":[],"key_responsibilities":"..."}"""
 
-AUTO_PLAN_PROMPT = """You are a senior technical & HR interviewer designing an intelligent phone screening plan for Priya (AI HR Recruiter at {company}).
+RESUME_EXTRACT_PROMPT = """You are a precise HR Resume parser.
+Extract candidate details from the uploaded resume text into JSON.
+
+RULES:
+- Do NOT invent skills, companies, or projects that are absent.
+- `total_experience_years`: numeric float if clear (or null if unknown / fresher).
+- `skills`: list of key skills/tools from the resume (max 25).
+- `projects`: list of concise 1-sentence summaries of projects/key achievements from the resume (max 6).
+
+Return ONLY valid JSON:
+{"name":"Candidate","email":null,"phone":null,"total_experience_years":null,"current_role":"","current_company":"","skills":[],"projects":[]}"""
+
+AUTO_PLAN_PROMPT = """You are a senior domain & HR interviewer designing an intelligent phone screening plan for Priya (AI Recruiter at {company}).
 
 JOB REQUIREMENT:
 {job_facts}
@@ -58,27 +71,56 @@ CANDIDATE PROFILE & JD GAP COMPARISON (from Qdrant Resume):
 {candidate_block}
 
 GOAL:
-Design a crisp, natural, high-signal {target_count}-question screening plan that mixes:
-1. "technical" questions (2-3 questions):
-   - Probe genuine hands-on depth on candidate's CLAIMED projects/skills that overlap JD must-haves.
-   - Verify any MISSING JD must-have skills cleanly without sounding robotic.
+Design a crisp, natural, high-signal {target_count}-question screening plan strictly matched to THIS JD's domain/industry that mixes:
+1. "technical" questions (2-3 questions — meaning core functional & domain skills for THIS role, e.g. coding/cloud for Software, ROAS/SEO/campaigns for Marketing, credit/KYC/compliance for Banking, clinical/SOPs for Healthcare, enterprise sales/pipeline for BD; NEVER inject software terms into non-IT JDs):
+   - If candidate resume is provided: probe hands-on depth on candidate's CLAIMED projects/work overlapping JD must-haves, and verify MISSING JD must-have skills cleanly.
+   - If no resume is provided: focus on the core functional competencies and real-world workflows required by THIS JD.
 2. "behavioral" questions (1-2 questions):
-   - Ownership, production incident handling, deadline trade-offs, or team collaboration tailored to candidate's experience level.
+   - Ownership, handling unexpected failures/escalations, stakeholder alignment, or deadline trade-offs tailored to this role.
 3. "conditional" questions (1-2 questions):
-   - Include at least ONE situational/what-if scenario question for this role, AND/OR a conditional follow-on topic with `trigger_if` (e.g. "Ask only if candidate confirms cloud/deployment hands-on experience in earlier turns").
+   - Include at least ONE situational/what-if scenario question realistic to THIS role, AND/OR a conditional follow-on topic with `trigger_if` (e.g. "Ask only if candidate confirms direct ownership of X in earlier turns").
 
 RULES FOR EACH QUESTION:
-- `id`: short snake_case slug like "q1_tech_rag", "q2_beh_outage", "q3_cond_scale"
+- `id`: short snake_case slug like "q1_domain_core", "q2_beh_ownership", "q3_cond_scenario"
 - `category`: strictly one of "technical", "behavioral", "conditional"
 - `question`: short, natural spoken sentence (15-25 words max, TTS-friendly, no markdown)
 - `answer_criteria`: what a genuine, concrete answer must include
-- `follow_up_hint`: what deeper detail or trade-off Priya should ask if the candidate gives a valid answer (1-line hint)
+- `follow_up_hint`: what deeper detail, metric, ownership check, or trade-off Priya should ask if the candidate gives a valid answer (1-line hint)
 - `trigger_if`: optional string condition for conditional branching, or null if always asked
-- `max_follow_ups`: integer 1 or 2 (2 for deep technical/behavioral, 1 for conditional)
-- Interleave categories naturally (do NOT lump all easy or same-type questions blindly if mixing feels better).
+- `max_follow_ups`: integer 1 or 2 (2 for core domain/behavioral, 1 for conditional)
+- Interleave categories naturally so the conversation flows smoothly.
 
 Return ONLY valid JSON:
 {"questions":[{"id":"...","category":"technical|behavioral|conditional","question":"...","answer_criteria":"...","follow_up_hint":"...","trigger_if":null,"max_follow_ups":1}]}"""
+
+REFINE_PLAN_PROMPT = """You are refining an AI screening question plan based strictly on the recruiter's feedback.
+
+JOB REQUIREMENT:
+{job_facts}
+{responsibilities_block}
+
+CANDIDATE CONTEXT:
+{candidate_block}
+
+CURRENT DRAFT QUESTIONS (JSON):
+{current_questions_json}
+
+RECRUITER FEEDBACK:
+{recruiter_feedback}
+
+RULES:
+1. Interpret and apply the recruiter's feedback accurately:
+   - Increase complexity ("harder", "more senior", "deeper", "increase complexity"): rewrite the targeted questions (or all non-logistics questions if unspecified) to probe strategic trade-offs, edge cases, risk/failure handling, and measurable impact/KPIs; raise `answer_criteria` and `follow_up_hint` rigor accordingly.
+   - Decrease complexity ("simpler", "easier", "entry-level", "fresher", "decrease complexity"): simplify the targeted questions (or all non-logistics questions) into clear, foundational, practical day-to-day execution checks.
+   - Targeted edits ("change Q2", "replace behavioral question", "focus more on X", "add a question on Y", "remove Q3"): modify, add, or remove ONLY what the recruiter requested while keeping other questions intact!
+   - Full regeneration ("regenerate", "change all", "didn't like these", "new set"): generate a completely fresh, non-repetitive question set grounded in THIS JD.
+2. Strict Grounding & Schema:
+   - Stay 100% inside THIS JD's real domain/industry (never inject unrelated IT jargon into non-IT roles).
+   - Keep each `question` concise (15-25 words, natural spoken English ready for TTS, no markdown).
+   - Preserve valid fields on every item: `id`, `category` ("technical" | "behavioral" | "conditional" | "logistics"), `question`, `answer_criteria`, `follow_up_hint`, `trigger_if` (null or string), `max_follow_ups` (0-3).
+
+Return ONLY valid JSON:
+{"change_summary":"1-sentence summary of edits made","questions":[{"id":"...","category":"technical|behavioral|conditional|logistics","question":"...","answer_criteria":"...","follow_up_hint":"...","trigger_if":null,"max_follow_ups":1}]}"""
 
 NORMALIZE_PROVIDED_PROMPT = """You are organizing recruiter-supplied screening questions for Priya (AI HR Recruiter).
 Tag any missing metadata cleanly without changing the meaning of the recruiter's questions.
@@ -161,6 +203,7 @@ class PlannedInterview:
     pre_call_plan: PreCallPlan | None = None
     extra_responsibilities: str = ""
     extra_stt_terms: list[str] = field(default_factory=list)
+    refinement_note: str = ""
 
     def to_plan_json(self) -> dict[str, Any]:
         return {
@@ -208,13 +251,13 @@ def _groq_json_call(system_prompt: str, user_prompt: str, max_tokens: int = 900)
         timeout=35.0,
     ) as client:
         resp: httpx.Response | None = None
-        for attempt in range(4):
+        for attempt in range(6):
             resp = client.post(GROQ_CHAT_URL, json=payload)
             if resp.status_code not in {429, 503}:
                 break
             wait_s = min(
-                max(float(resp.headers.get("retry-after", "3.0")), 2.0 * (attempt + 1)) + 0.4,
-                20.0,
+                max(float(resp.headers.get("retry-after", "5.0")), 4.0 * (attempt + 1)) + 0.5,
+                25.0,
             )
             time.sleep(wait_s)
         assert resp is not None
@@ -269,7 +312,7 @@ def job_requirement_from_dict(
         nice = _split_skills(data.get("nice_to_have_skills"))
         req = JobRequirement(
             job_id=str(data.get("job_id") or job_id),
-            role=str(data.get("role") or "Developer"),
+            role=str(data.get("role") or "Specialist"),
             company=str(data.get("company") or company),
             work_mode=str(data.get("work_mode") or "Hybrid"),
             location=str(data.get("location") or "Noida"),
@@ -277,7 +320,7 @@ def job_requirement_from_dict(
             budget_lpa_max=_parse_int_field(data.get("budget_lpa_max"), 0),
             max_notice_days=_parse_int_field(data.get("max_notice_days"), 60),
             min_exp_years=_parse_float_field(data.get("min_exp_years"), 2.0),
-            must_have_skills=skills or ["Python"],
+            must_have_skills=skills,
             nice_to_have_skills=nice,
         )
         return req, str(data.get("key_responsibilities") or "")
@@ -290,7 +333,7 @@ def job_requirement_from_dict(
 
     req = JobRequirement(
         job_id=job_id,
-        role=str(data.get("Job Title") or data.get("job_title") or "Software Developer"),
+        role=str(data.get("Job Title") or data.get("job_title") or "Specialist"),
         company=company,
         work_mode=str(data.get("Work mode") or data.get("work_mode") or "Not specified in JD"),
         location=str(data.get("Location") or data.get("location") or "Not specified in JD"),
@@ -301,7 +344,7 @@ def job_requirement_from_dict(
             data.get("MIn.Experience") or data.get("Min.Experience") or data.get("min_exp"),
             2.0,
         ),
-        must_have_skills=skills[:10] if skills else ["Python"],
+        must_have_skills=skills[:10],
         nice_to_have_skills=skills[10:18],
     )
     resp_text = str(data.get("Key Responsibilities") or data.get("Job Description") or "").strip()
@@ -374,6 +417,52 @@ def load_jd_requirement(
         return job_requirement_from_dict(parsed, company=company)
 
     return DEFAULT_GENAI_JD, ""
+
+
+def load_candidate_from_file(
+    resume_file: str | Path | None = None,
+    resume_text: str | None = None,
+) -> CandidateProfile:
+    """Parse an uploaded resume (.pdf, .txt, .md, or .json) into CandidateProfile."""
+    data: dict[str, Any]
+    tag = "uploaded"
+    if resume_file is not None:
+        p = Path(resume_file)
+        if not p.exists():
+            raise FileNotFoundError(f"Resume file not found: {p}")
+        tag = p.stem
+        if p.suffix.lower() == ".json":
+            data = json.loads(p.read_text(encoding="utf-8"))
+        elif p.suffix.lower() == ".pdf":
+            raw_text = _extract_pdf_text(p)
+            data = _groq_json_call(RESUME_EXTRACT_PROMPT, raw_text[:8000], max_tokens=600)
+        else:
+            raw_text = p.read_text(encoding="utf-8")
+            data = _groq_json_call(RESUME_EXTRACT_PROMPT, raw_text[:8000], max_tokens=600)
+    elif resume_text and resume_text.strip():
+        data = _groq_json_call(RESUME_EXTRACT_PROMPT, resume_text.strip()[:8000], max_tokens=600)
+    else:
+        raise ValueError("Provide resume_file or resume_text")
+
+    raw_name = str(data.get("name") or "Candidate").strip() or "Candidate"
+    exp_raw = data.get("total_experience_years")
+    exp_years = float(exp_raw) if isinstance(exp_raw, (int, float)) else None
+    return CandidateProfile(
+        point_id=f"file_{tag}",
+        candidate_id=f"cand_file_{tag}",
+        resume_id=None,
+        creator_id="creator_1",
+        client_id="client_1",
+        name=raw_name,
+        first_name=raw_name.split()[0],
+        email=str(data.get("email")).strip() if data.get("email") else None,
+        phones=parse_indian_phones(data.get("phone") or data.get("mobile_number")),
+        total_experience_years=exp_years,
+        current_role=str(data.get("current_role") or "").strip(),
+        current_company=str(data.get("current_company") or "").strip(),
+        skills=_split_skills(data.get("skills")),
+        projects=list(data.get("projects") or []),
+    )
 
 
 def _interleave_topics(topics: list[InterviewTopic]) -> list[InterviewTopic]:
@@ -468,15 +557,7 @@ def build_mixed_interview_plan(
             topics = _interleave_topics(topics)
         source_mode = "provided_mixed"
     else:
-        if pre_plan and candidate:
-            projects_str = "; ".join(str(p)[:120] for p in candidate.projects[:4]) or "None listed"
-            cand_block = (
-                pre_plan.to_candidate_context_text()
-                + f"\n- Full Candidate Skills: {', '.join(candidate.skills[:20]) or 'None listed'}"
-                + f"\n- Resume Projects Sample: {projects_str}"
-            )
-        else:
-            cand_block = "- No prior resume loaded from Qdrant (focus purely on JD must-haves, scenario depth, and behavioral fit)."
+        cand_block = _format_candidate_block(candidate, pre_plan)
 
         resp_block = f"- Key Responsibilities: {extra_responsibilities[:500]}" if extra_responsibilities else ""
         sys_prompt = (
@@ -511,6 +592,73 @@ def build_mixed_interview_plan(
         pre_call_plan=pre_plan,
         extra_responsibilities=extra_responsibilities,
         extra_stt_terms=_build_stt_terms(job, candidate),
+    )
+
+
+def _format_candidate_block(
+    candidate: CandidateProfile | None,
+    pre_plan: PreCallPlan | None,
+) -> str:
+    if pre_plan and candidate:
+        projects_str = "; ".join(str(p)[:120] for p in candidate.projects[:4]) or "None listed"
+        return (
+            pre_plan.to_candidate_context_text()
+            + f"\n- Full Candidate Skills: {', '.join(candidate.skills[:20]) or 'None listed'}"
+            + f"\n- Resume Projects Sample: {projects_str}"
+        )
+    return "- No prior resume loaded from Qdrant (focus purely on JD must-haves, scenario depth, and behavioral fit)."
+
+
+def refine_interview_plan(
+    plan: PlannedInterview,
+    recruiter_feedback: str,
+    mix_strategy: str = "given",
+) -> PlannedInterview:
+    """
+    Refine an existing PlannedInterview using natural-language recruiter feedback:
+    increase/decrease complexity, swap/add/remove specific questions, or regenerate all.
+    """
+    feedback = recruiter_feedback.strip()
+    if not feedback:
+        return plan
+
+    cand_block = _format_candidate_block(plan.candidate, plan.pre_call_plan)
+    resp_block = f"- Key Responsibilities: {plan.extra_responsibilities[:500]}" if plan.extra_responsibilities else ""
+    current_json = json.dumps([t.to_dict() for t in plan.topics], ensure_ascii=False, indent=2)
+
+    sys_prompt = (
+        REFINE_PLAN_PROMPT
+        .replace("{job_facts}", plan.job.to_facts_text())
+        .replace("{responsibilities_block}", resp_block)
+        .replace("{candidate_block}", cand_block)
+        .replace("{current_questions_json}", current_json)
+        .replace("{recruiter_feedback}", feedback)
+    )
+    refined = _groq_json_call(
+        sys_prompt,
+        "Apply the recruiter's feedback carefully and return the updated JSON question plan.",
+        max_tokens=1500,
+    )
+    topics = [
+        InterviewTopic.from_dict(it, i)
+        for i, it in enumerate(refined.get("questions") or [], 1)
+        if str(it.get("question") or "").strip()
+    ]
+    if not topics:
+        raise RuntimeError("Refinement returned no valid questions; keeping previous plan.")
+
+    if mix_strategy == "interleaved":
+        topics = _interleave_topics(topics)
+
+    return PlannedInterview(
+        source_mode=plan.source_mode,
+        job=plan.job,
+        topics=topics,
+        candidate=plan.candidate,
+        pre_call_plan=plan.pre_call_plan,
+        extra_responsibilities=plan.extra_responsibilities,
+        extra_stt_terms=plan.extra_stt_terms,
+        refinement_note=str(refined.get("change_summary") or "Updated per recruiter feedback.").strip(),
     )
 
 

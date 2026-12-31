@@ -40,7 +40,15 @@ from app.voice_bot.intelligent_qa import (
 )
 from app.voice_bot.live_mic import StreamingSileroVAD, capture_speech_turn, play_wav
 from app.voice_bot.pre_call_planner import build_pre_call_plan
-from app.voice_bot.question_planner import build_mixed_interview_plan, load_jd_requirement
+from app.voice_bot.question_assistant import QuestionAssistant
+from app.voice_bot.question_planner import (
+    PlannedInterview,
+    build_mixed_interview_plan,
+    load_candidate_from_file,
+    load_jd_requirement,
+    refine_interview_plan,
+    save_intelligent_template,
+)
 from app.voice_bot.voice_pipeline import (
     DEVANAGARI_RE,
     GROQ_CHAT_URL,
@@ -142,6 +150,77 @@ def _collect_interactive_questions() -> tuple[str, str, list[CustomQuestion]]:
     return cand_name, role_name, questions
 
 
+def _print_planned_topics(planned: PlannedInterview, version_label: str) -> None:
+    print(f"\n[Planner] Draft Questions ({version_label} | source={planned.source_mode} | {len(planned.topics)} topics):")
+    if planned.refinement_note:
+        print(f"  Changes applied: {planned.refinement_note}")
+    for idx, t in enumerate(planned.topics, 1):
+        cond = f" | trigger_if={t.trigger_if}" if t.trigger_if else ""
+        print(f"  {idx}. [{t.id} | {t.category} | max_fu={t.max_follow_ups}{cond}] {t.question}")
+        print(f"     -> Criteria: {t.answer_criteria}")
+        print(f"     -> Follow-up: {t.follow_up_hint}")
+
+
+def _interactive_review_plan(
+    planned: PlannedInterview,
+    plan_only: bool = False,
+) -> PlannedInterview | None:
+    """Allow recruiter to approve or iteratively refine questions before dialing/saving."""
+    version = 1
+    _print_planned_topics(planned, f"v{version}")
+    action_label = "save questions" if plan_only else "start call"
+    while True:
+        try:
+            ans = input(
+                f"\nApprove & {action_label}? (Press Enter/'yes' to {action_label}, type changes e.g. 'increase complexity', or 'exit'): > "
+            ).strip()
+        except (EOFError, KeyboardInterrupt):
+            return None if isinstance(sys.exc_info()[1], KeyboardInterrupt) else planned
+        low = ans.lower()
+        if low in {"", "y", "yes", "ok", "approve", "start", "save"}:
+            return planned
+        if low in {"exit", "quit", "cancel", "stop"}:
+            return None
+        print("[Planner] Refining questions based on your feedback...", flush=True)
+        planned = refine_interview_plan(planned, ans)
+        version += 1
+        _print_planned_topics(planned, f"v{version}")
+
+
+def _run_ai_assistant_session(
+    jd_req,
+    jd_resp: str,
+    profile,
+    plan_only: bool = False,
+    mix_strategy: str = "given",
+) -> PlannedInterview | None:
+    """Interactive multi-turn AI Assistant conversation using Dynamic Prompting."""
+    assistant = QuestionAssistant(job=jd_req, extra_responsibilities=jd_resp, candidate=profile)
+    print("\n" + "=" * 80)
+    print("[AI ASSISTANT]: " + assistant.opening_prompt())
+    print("=" * 80)
+    action_hint = "approve/save" if plan_only else "approve/start call"
+    while True:
+        try:
+            msg = input(f"\n[YOU -> AI ASSISTANT] (type request, '{action_hint}', or 'exit'): > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return assistant.current_plan(mix_strategy) if (assistant.topics and not isinstance(sys.exc_info()[1], KeyboardInterrupt)) else None
+        if not msg:
+            continue
+        if msg.lower() in {"exit", "quit", "cancel", "stop"}:
+            return None
+        turn = assistant.step(msg)
+        print(f"\n[AI ASSISTANT]: {turn.assistant_message}")
+        if turn.action == "APPROVED" and turn.plan is not None:
+            return assistant.current_plan(mix_strategy)
+        if turn.topics:
+            for idx, t in enumerate(turn.topics, 1):
+                cond = f" | trigger_if={t.trigger_if}" if t.trigger_if else ""
+                print(f"  {idx}. [{t.id} | {t.category} | max_fu={t.max_follow_ups}{cond}] {t.question}")
+                print(f"     -> Criteria: {t.answer_criteria}")
+                print(f"     -> Follow-up: {t.follow_up_hint}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live interactive mic call with Priya")
     parser.add_argument("--stt", choices=["local_cpu", "groq"], default=None, help="STT backend override")
@@ -149,10 +228,16 @@ def main() -> None:
     parser.add_argument("--lang", choices=["auto", "en", "hi"], default="auto", help="Speech recognition language mode (default: auto for EN/HI/Hinglish)")
     parser.add_argument("--skip-lang-check", action="store_true", help="Skip Turn-1 'English, Hindi, or both?' check in Mode #1/#2")
     parser.add_argument("--resume-id", type=str, default=None, help="Optional Qdrant resume_id for personalized call & JD skill comparison")
+    parser.add_argument("--resume-file", type=str, default=None, help="Optional uploaded candidate resume (.pdf, .txt, .json) for JD vs Resume planning")
     parser.add_argument("--jd-file", type=str, default=None, help="Optional JD file (.pdf, .json, .txt) — skills & facts auto-extracted")
     parser.add_argument("--jd-text", type=str, default=None, help="Optional raw JD text snippet")
+    parser.add_argument("--ai-assistant", action="store_true", help="Interactive multi-turn AI Assistant chat to ask & pick question types/mix/edits before calling")
+    parser.add_argument("--copilot", dest="ai_assistant", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--mix-strategy", choices=["interleaved", "given"], default="interleaved", help="Mode #2 question ordering")
     parser.add_argument("--num-questions", type=int, default=6, help="Number of auto-generated Mode #2 questions when none supplied")
+    parser.add_argument("--review", action="store_true", help="Interactively review/refine Mode #2 questions before starting call (ON by default)")
+    parser.add_argument("--no-review", action="store_true", help="Skip Mode #2 interactive review and start immediately")
+    parser.add_argument("--plan-only", action="store_true", help="Generate/review/refine Mode #2 questions, save to PostgreSQL, and exit without starting a call")
     parser.add_argument("--custom-qa", action="store_true", help="Run Mode #1 Dynamic Custom Questions interactively")
     parser.add_argument("--questions-file", type=str, default=None, help="JSON file of custom or Mode #2 mixed questions")
     parser.add_argument("--template-id", type=str, default=None, help="Load saved custom questions template from Postgres (e.g. tpl_dynamic_custom)")
@@ -168,7 +253,7 @@ def main() -> None:
     init_db()
     use_intelligent_qa = (
         args.mode == "intelligent"
-        or (args.mode == "auto" and bool(args.jd_file or args.jd_text) and not args.custom_qa)
+        or (args.mode == "auto" and bool(args.jd_file or args.jd_text or args.plan_only or args.ai_assistant or args.resume_file) and not args.custom_qa)
     )
     use_dynamic_qa = (not use_intelligent_qa) and (
         args.mode == "dynamic" or bool(args.custom_qa or args.questions_file or args.template_id)
@@ -193,6 +278,14 @@ def main() -> None:
             )
         finally:
             loader.close()
+    elif args.resume_file:
+        profile = load_candidate_from_file(args.resume_file)
+        plan = build_pre_call_plan(profile, jd_req)
+        candidate_id = profile.candidate_id
+        print(
+            f"[Resume] Loaded {args.resume_file} ({profile.name}) | "
+            f"Matched={plan.matched_must_have} | Gaps={plan.missing_must_have}"
+        )
 
     intel_config = None
     dyn_config = None
@@ -205,19 +298,36 @@ def main() -> None:
             provided_qs = [q.to_dict() for q in custom_qs]
 
         cand_name = args.candidate or (profile.name if profile else "Rahul Verma")
-        print("[Planner] Building Mode #2 mixed interview plan...", flush=True)
-        planned = build_mixed_interview_plan(
-            job=jd_req,
-            candidate=profile,
-            provided_questions=provided_qs,
-            extra_responsibilities=jd_resp,
-            mix_strategy=args.mix_strategy,
-            target_count=args.num_questions,
-        )
-        print(f"[Planner] source={planned.source_mode} | {len(planned.topics)} topics:")
-        for t in planned.topics:
-            cond = f" | trigger_if={t.trigger_if}" if t.trigger_if else ""
-            print(f"  - [{t.id} | {t.category} | max_fu={t.max_follow_ups}{cond}] {t.question}")
+        if args.ai_assistant and not provided_qs:
+            planned = _run_ai_assistant_session(
+                jd_req=jd_req,
+                jd_resp=jd_resp,
+                profile=profile,
+                plan_only=args.plan_only,
+                mix_strategy=args.mix_strategy,
+            )
+            if planned is None:
+                print("[AI Assistant] Cancelled before saving/dialing.")
+                return
+        else:
+            print("[Planner] Building Mode #2 mixed interview plan...", flush=True)
+            planned = build_mixed_interview_plan(
+                job=jd_req,
+                candidate=profile,
+                provided_questions=provided_qs,
+                extra_responsibilities=jd_resp,
+                mix_strategy=args.mix_strategy,
+                target_count=args.num_questions,
+            )
+            should_review = (not args.no_review) or args.review or args.plan_only
+            if should_review:
+                reviewed = _interactive_review_plan(planned, plan_only=args.plan_only)
+                if reviewed is None:
+                    print("[Planner] Cancelled before saving/dialing.")
+                    return
+                planned = reviewed
+            else:
+                _print_planned_topics(planned, "auto")
 
         intel_config = IntelligentCallConfig(
             plan=planned,
@@ -228,6 +338,22 @@ def main() -> None:
             phones=profile.phones if profile else ["+919800000001"],
             ask_language_preference=not args.skip_lang_check,
         )
+        if args.plan_only:
+            greeting_script = (
+                f"Hello, am I speaking with {cand_name}? "
+                f"This is Priya calling from {planned.job.company} regarding the {planned.job.role} role."
+            )
+            save_intelligent_template(
+                template_id=intel_config.template_id,
+                plan=planned,
+                greeting_script=greeting_script,
+                created_by=intel_config.creator_id,
+            )
+            print(
+                f"\n[Planner] Saved approved plan to PostgreSQL "
+                f"(template_id={intel_config.template_id}, topics={len(planned.topics)}) — exiting (--plan-only)."
+            )
+            return
     elif use_dynamic_qa:
         if args.template_id:
             questions = load_screening_template(args.template_id)
